@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-POE 图像识别触发器  (PoeOcrTrigger)
+POE PixelSentinel · 流放之路像素哨兵
 --------------------------------------------------
 用途：框选屏幕上一小块区域 -> 定时截图 -> 判定 -> 命中时按下可自定义的按键
 
@@ -23,6 +23,7 @@ import unicodedata
 import asyncio
 import ctypes
 import logging
+import logging.handlers
 from datetime import datetime
 
 import tkinter as tk
@@ -100,25 +101,29 @@ CONFIG_PATH = os.path.join(APP_DIR, "ocr_trigger_config.json")
 SAMPLE_DIR = os.path.join(APP_DIR, "samples")
 SAMPLE_PATH = os.path.join(APP_DIR, "sample_region.png")   # 旧版单样本，启动时迁移
 SHOW_FLAG = os.path.join(APP_DIR, "show.flag")             # 外部请求显示界面的标记
-WIN_TITLE = "POE 图像识别触发器"
-APP_USER_MODEL_ID = "Wujigiegie.Poe2OcrTrigger"   # 任务栏身份，须与快捷方式里的 AppID 一致
+WIN_TITLE = "流放之路 · 像素哨兵"
+APP_USER_MODEL_ID = "Wujigiegie.PoePixelSentinel"   # 任务栏身份，须与快捷方式里的 AppID 一致
 MAX_SAMPLES = 6
-MAX_GROUPS = 3
+MAX_GROUPS = 6
 WIN_W = 660
-WIN_H = 1050
+WIN_H = 1090
 
 os.makedirs(LOG_DIR, exist_ok=True)
 os.makedirs(SHOT_DIR, exist_ok=True)
 os.makedirs(SAMPLE_DIR, exist_ok=True)
 
-logging.basicConfig(
-    filename=os.path.join(LOG_DIR, "ocr_trigger.log"),
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    encoding="utf-8",
-)
-log = logging.getLogger("PoeOcrTrigger")
+# 日志：滚动写入，单文件 512 KB × 4 份，总量上限约 2 MB。
+# 默认只记录启动、停止、异常这类关键事件；每次命中的明细要勾「记录命中明细」才写。
 LOG_FILE = os.path.join(LOG_DIR, "ocr_trigger.log")
+_log_handler = logging.handlers.RotatingFileHandler(
+    LOG_FILE, maxBytes=512 * 1024, backupCount=3, encoding="utf-8")
+_log_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+log = logging.getLogger("PoePixelSentinel")
+log.setLevel(logging.INFO)
+log.addHandler(_log_handler)
+log.propagate = False
+
+VERBOSE_LOG = False          # 是否记录每次命中/每轮判定，由界面开关控制
 
 
 # ---------------------------------------------------------------- 外观
@@ -162,6 +167,7 @@ DEFAULT_CONFIG = {
     "hide_on_run": True,
     "hide_after_stop": True,    # 停止后不弹回窗口，避免打断游戏
     "save_shots": False,        # 命中时是否存档截图（排查用，默认关）
+    "verbose_log": False,       # 是否把每次命中写进日志（默认只记启动/停止/异常）
     "topmost": True,
     "geometry": None,
 }
@@ -656,7 +662,7 @@ class PoeOcrApp(ctk.CTk):
                 pystray.MenuItem("退出", lambda i, it: self.after(0, self._on_close)),
             )
             self._tray = pystray.Icon("poe_ocr_trigger", self._tray_image(),
-                                      "POE 图像识别触发器（双击显示界面）", menu)
+                                      "流放之路 · 像素哨兵（双击显示界面）", menu)
             threading.Thread(target=self._tray.run, daemon=True).start()
             log.info("托盘图标已启动")
         except Exception as e:
@@ -779,6 +785,7 @@ class PoeOcrApp(ctk.CTk):
             g["threshold"] = self._safe_float(self.e_threshold.get(), 0.80)
             g["mode"] = self.var_mode.get()
             g["edge"] = bool(self.var_edge.get())
+            g["enabled"] = bool(self.var_group_enabled.get())
         except Exception:
             log.exception("同步当前组参数失败")
 
@@ -815,6 +822,8 @@ class PoeOcrApp(ctk.CTk):
                 else bool(self.cfg.get("hide_after_stop", True)),
                 "topmost": bool(self.var_top.get())
                 if hasattr(self, "var_top") else bool(self.cfg.get("topmost", True)),
+                "verbose_log": bool(self.var_verbose.get())
+                if hasattr(self, "var_verbose") else bool(self.cfg.get("verbose_log", False)),
                 "geometry": self.geometry(),
             })
             with open(CONFIG_PATH, "w", encoding="utf-8") as f:
@@ -839,7 +848,7 @@ class PoeOcrApp(ctk.CTk):
 
     # ------------------------------------------------ UI
     def _build_ui(self):
-        self.title("POE 图像识别触发器")
+        self.title(WIN_TITLE)
         self.geometry("%dx%d+40+30" % (WIN_W, WIN_H))
         self.minsize(WIN_W - 20, WIN_H - 60)
         self.configure(fg_color=BG)
@@ -849,7 +858,7 @@ class PoeOcrApp(ctk.CTk):
 
         head = ctk.CTkFrame(root, fg_color="transparent")
         head.pack(fill="x")
-        ctk.CTkLabel(head, text="POE 图像识别触发器", font=FONT_TITLE,
+        ctk.CTkLabel(head, text="流放之路 · 像素哨兵", font=FONT_TITLE,
                      text_color=GOLD).pack(side="left")
         ctk.CTkLabel(head, text="  定时截图 · 判定命中 · 自动按键",
                      font=FONT_SUB, text_color=TEXT_DIM).pack(side="left", pady=(8, 0))
@@ -867,9 +876,21 @@ class PoeOcrApp(ctk.CTk):
                      width=56, anchor="w").pack(side="left")
         self.group_tabs = ctk.CTkFrame(gti, fg_color="transparent")
         self.group_tabs.pack(side="left")
-        self.group_tip = ctk.CTkLabel(gti, text="每组独立区域与按键", font=FONT_SMALL,
+        self.group_tip = ctk.CTkLabel(gti, text="独立配置", font=FONT_SMALL,
                                       text_color=GOLD_DIM, anchor="w")
-        self.group_tip.pack(side="left", padx=(10, 0))
+        self.group_tip.pack(side="left", padx=(8, 0))
+
+        # 本组启用开关：不勾选就保留配置、但不参与监测
+        gti2 = ctk.CTkFrame(gt, fg_color="transparent")
+        gti2.pack(fill="x", padx=12, pady=(0, 8))
+        self.var_group_enabled = tk.BooleanVar(value=True)
+        self.chk_group_enabled = ctk.CTkCheckBox(
+            gti2, text="启用本组（不勾选则保留配置，但不参与监测）",
+            variable=self.var_group_enabled, font=FONT_SMALL, text_color=TEXT_DIM,
+            fg_color=RED, hover_color=RED_HOVER, border_color=GOLD_DIM,
+            checkbox_width=18, checkbox_height=18,
+            command=self._on_group_enabled_toggle)
+        self.chk_group_enabled.pack(side="left")
 
         # 快捷键条
         hk = ctk.CTkFrame(root, fg_color=CARD, corner_radius=10)
@@ -1100,6 +1121,18 @@ class PoeOcrApp(ctk.CTk):
                                           text_color=GOLD_DIM, anchor="w")
         self.lbl_hide_hint.pack(side="left", padx=(14, 0))
 
+        # 日志：默认只记启动/停止/异常，勾上才把每次命中写进日志
+        row_sw3 = ctk.CTkFrame(param, fg_color="transparent")
+        row_sw3.pack(fill="x", padx=14, pady=(0, 10))
+        self.var_verbose = tk.BooleanVar(value=False)
+        ctk.CTkCheckBox(row_sw3, text="记录命中明细", variable=self.var_verbose,
+                        font=FONT_SMALL, text_color=TEXT_DIM, fg_color=RED,
+                        hover_color=RED_HOVER, border_color=GOLD_DIM,
+                        checkbox_width=18, checkbox_height=18,
+                        command=self._on_verbose_toggle).pack(side="left")
+        ctk.CTkLabel(row_sw3, text="默认只记启动/停止/异常；日志按 512KB×4 滚动，不会无限增长",
+                     font=FONT_SMALL, text_color=GOLD_DIM, anchor="w").pack(side="left", padx=(10, 0))
+
         # 开始 / 停止
         btns = ctk.CTkFrame(root, fg_color="transparent")
         btns.pack(fill="x", pady=(12, 0))
@@ -1147,7 +1180,8 @@ class PoeOcrApp(ctk.CTk):
     # ------------------------------------------------ 组切换
     def _refresh_group_tabs(self):
         sig = tuple([self.running] + [
-            (i, g.get("name"), bool(g.get("region")), g.get("hit_count"))
+            (i, g.get("name"), bool(g.get("region")), g.get("hit_count"),
+             bool(g.get("enabled", True)))
             for i, g in enumerate(self.groups)])
         if sig == getattr(self, "_tabs_sig", None):
             return
@@ -1157,21 +1191,36 @@ class PoeOcrApp(ctk.CTk):
                 w.destroy()
         except Exception:
             pass
+        n = len(self.groups)
+        narrow = n > 3          # 组多时收窄，保证＋－始终留在可视区
+        try:
+            self.group_tip.configure(text="%d/%d" % (n, MAX_GROUPS))
+        except Exception:
+            pass
         for i, g in enumerate(self.groups):
             active = (i == self.current_group)
             text = g.get("name") or ("组 %d" % (i + 1))
-            if not g.get("region"):
-                text += " · 未设"
-            elif g.get("hit_count"):
-                text += " · %d次" % g["hit_count"]
+            if narrow:
+                if not g.get("enabled", True):
+                    text += "·停"
+                elif g.get("hit_count"):
+                    text += "·%d" % g["hit_count"]
+            else:
+                if not g.get("enabled", True):
+                    text += " · 停用"
+                if not g.get("region"):
+                    text += " · 未设"
+                elif g.get("hit_count"):
+                    text += " · %d次" % g["hit_count"]
             ctk.CTkButton(
-                self.group_tabs, text=text, width=108, height=30, font=FONT_SMALL,
+                self.group_tabs, text=text, width=66 if narrow else 108, height=30,
+                font=FONT_SMALL,
                 fg_color=RED if active else CARD2,
                 hover_color=RED_HOVER if active else "#3A3040",
                 border_width=1, border_color=GOLD if active else GOLD_DIM,
                 text_color="#F5EFE3" if active else TEXT_DIM,
                 state="disabled" if self.running else "normal",
-                command=lambda k=i: self._switch_group(k)).pack(side="left", padx=(0, 6))
+                command=lambda k=i: self._switch_group(k)).pack(side="left", padx=(0, 4))
         if len(self.groups) < MAX_GROUPS:
             ctk.CTkButton(
                 self.group_tabs, text="＋", width=40, height=30, font=FONT_BTN,
@@ -1179,6 +1228,13 @@ class PoeOcrApp(ctk.CTk):
                 border_color=GOLD_DIM, text_color=GOLD,
                 state="disabled" if self.running else "normal",
                 command=self._add_group).pack(side="left")
+        if len(self.groups) > 1:
+            ctk.CTkButton(
+                self.group_tabs, text="－", width=40, height=30, font=FONT_BTN,
+                fg_color="transparent", hover_color=CARD2, border_width=1,
+                border_color="#7A3A44", text_color="#E08080",
+                state="disabled" if self.running else "normal",
+                command=self._delete_group).pack(side="left", padx=(6, 0))
 
     def _switch_group(self, idx):
         if idx < 0 or idx >= len(self.groups) or idx == self.current_group:
@@ -1205,6 +1261,63 @@ class PoeOcrApp(ctk.CTk):
         self._switch_group(len(self.groups) - 1)
         self._refresh_group_tabs()
 
+    def _on_group_enabled_toggle(self):
+        """勾选/取消「启用本组」：只影响是否参与监测，配置与样本都保留。"""
+        try:
+            g = self.groups[self.current_group]
+            g["enabled"] = bool(self.var_group_enabled.get())
+            self._save_config()
+            self._tabs_sig = None
+            self._refresh_group_tabs()
+            self.set_status("%s 已%s" % (g.get("name"), "启用" if g["enabled"] else "停用（配置保留）"),
+                            TEXT_DIM)
+        except Exception:
+            log.exception("切换组启用状态失败")
+
+    def _delete_group(self):
+        """删除当前组：连同它的样本目录一起删，后面的组号与目录依次前移。"""
+        if self.running:
+            self.set_status("监测中不能删组，先按停止", ORANGE)
+            return
+        if len(self.groups) <= 1:
+            self.set_status("至少保留 1 组", ORANGE)
+            return
+        i = self.current_group
+        name = self.groups[i].get("name") or ("组 %d" % (i + 1))
+        if not messagebox.askyesno(
+                "删除监控组",
+                "确定删除「%s」？\n\n该组的区域、样本和参数会一起删掉，其他组不受影响。"
+                % name, parent=self):
+            return
+        try:
+            shutil.rmtree(self._group_sample_dir(i), ignore_errors=True)
+            for j in range(i + 1, len(self.groups)):
+                src = self._group_sample_dir(j)
+                dst = self._group_sample_dir(j - 1)
+                if os.path.isdir(src):
+                    if os.path.isdir(dst):
+                        shutil.rmtree(dst, ignore_errors=True)
+                    shutil.move(src, dst)
+            self.groups.pop(i)
+            for k, gg in enumerate(self.groups):
+                gg["name"] = "组 %d" % (k + 1)
+            self.current_group = min(i, len(self.groups) - 1)
+            self._samples = []
+            self._tabs_sig = None
+            self._apply_group_ui(self.current_group)
+            self._save_config()
+            self._refresh_group_tabs()
+            self.set_status("已删除 %s，当前共 %d 组" % (name, len(self.groups)), TEXT_DIM)
+            log.info("删除监控组 %s，剩余 %d 组", name, len(self.groups))
+        except Exception as e:
+            log.exception("删除组失败: %s", e)
+            self.set_status("删除组失败: %s" % e, "#E06060")
+
+    def _on_verbose_toggle(self):
+        self.verbose_on = bool(self.var_verbose.get())
+        self._save_config()
+        self.set_status("命中明细%s写入日志" % ("会" if self.verbose_on else "不再"), TEXT_DIM)
+
     def _apply_group_ui(self, idx):
         g = self.groups[idx]
         self.region = g.get("region")
@@ -1222,6 +1335,10 @@ class PoeOcrApp(ctk.CTk):
         self.seg_mode.set("样本比对" if mode == "template" else "OCR 识别")
         self._update_mode_hint(mode)
         self.var_edge.set(bool(g.get("edge", False)))
+        try:
+            self.var_group_enabled.set(bool(g.get("enabled", True)))
+        except Exception:
+            pass
         self.lbl_trigger.configure(text=self.trigger_key or "未设置")
         self._refresh_region_label()
         self._load_samples(quiet=True)
@@ -1262,6 +1379,11 @@ class PoeOcrApp(ctk.CTk):
         self.var_top.set(bool(self.cfg.get("topmost", True)))
         self.var_save_shots.set(bool(self.cfg.get("save_shots", False)))
         self.var_hide_after_stop.set(bool(self.cfg.get("hide_after_stop", True)))
+        try:
+            self.verbose_on = bool(self.cfg.get("verbose_log", False))
+            self.var_verbose.set(self.verbose_on)
+        except Exception:
+            self.verbose_on = False
 
         self._apply_group_ui(self.current_group)
         self._load_all_groups_samples()
@@ -1872,6 +1994,9 @@ class PoeOcrApp(ctk.CTk):
         skipped = []
         for i, g in enumerate(self.groups):
             name = g.get("name") or ("组 %d" % (i + 1))
+            if not g.get("enabled", True):
+                skipped.append("%s(已停用)" % name)
+                continue
             if not g.get("region"):
                 skipped.append(name)
                 continue
@@ -2140,14 +2265,15 @@ class PoeOcrApp(ctk.CTk):
                             g["hit_count"] += 1
                             if save_shots:
                                 self._write_shot(img, "hit_%s" % g["name"])
-                            log.info("[%s] 命中 → 按 %s（第 %d 次）",
-                                     g["name"], g["trigger_key"], g["hit_count"])
+                            if getattr(self, "verbose_on", False):
+                                log.info("[%s] 命中 → 按 %s（第 %d 次）",
+                                         g["name"], g["trigger_key"], g["hit_count"])
                         self._update_ui_async(gi, img, g, True, detail)
                     elif rounds[gi] == 1 or rounds[gi] % 6 == 0 or g["last_hit"]:
                         self._update_ui_async(gi, img, g, False, detail)
 
                     g["last_hit"] = hit
-                    if rounds[gi] % 30 == 0:
+                    if getattr(self, "verbose_on", False) and rounds[gi] % 30 == 0:
                         log.info("[%s] 轮次 %d hit=%s %s",
                                  g["name"], rounds[gi], hit, detail)
 
@@ -2256,7 +2382,7 @@ def main():
 
     threading.excepthook = th_excepthook
 
-    log.info("========== 启动 PoeOcrTrigger ==========")
+    log.info("========== 启动 PoePixelSentinel ==========")
     app = PoeOcrApp()
     app.mainloop()
     log.info("主循环结束，程序正常退出")
