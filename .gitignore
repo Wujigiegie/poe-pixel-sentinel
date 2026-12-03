@@ -1,0 +1,14 @@
+# 运行时数据 / 生成物，不入库
+runtime/
+samples/
+shots/
+logs/
+__pycache__/
+build/
+dist/
+*.spec
+*.exe
+
+# 个人配置：含屏幕绝对坐标，只提交示例
+ocr_trigger_config.json
+config.json
