@@ -16,6 +16,7 @@ import os
 import sys
 import json
 import time
+import shutil
 import threading
 import re
 import unicodedata
@@ -101,8 +102,9 @@ SAMPLE_PATH = os.path.join(APP_DIR, "sample_region.png")   # 旧版单样本，�
 SHOW_FLAG = os.path.join(APP_DIR, "show.flag")             # 外部请求显示界面的标记
 WIN_TITLE = "POE 图像识别触发器"
 MAX_SAMPLES = 6
+MAX_GROUPS = 3
 WIN_W = 660
-WIN_H = 1006
+WIN_H = 1050
 
 os.makedirs(LOG_DIR, exist_ok=True)
 os.makedirs(SHOT_DIR, exist_ok=True)
@@ -147,6 +149,7 @@ DEFAULT_CONFIG = {
     "hotkey_start": "f7",
     "hotkey_stop": "f10",
     "hotkey_show": "f6",        # 显示/隐藏界面（隐藏状态下叫回窗口）
+    "groups": [],               # 多监控组；空则由下面的旧字段迁移出一组
     "trigger_key": "1",
     "region": None,
     "target": "1",
@@ -496,11 +499,15 @@ class PoeOcrApp(ctk.CTk):
         ctk.set_default_color_theme("dark-blue")
 
         self.cfg = self._load_config()
-        self.region = self.cfg.get("region")
         self.hotkey_start = self.cfg.get("hotkey_start") or "f7"
         self.hotkey_stop = self.cfg.get("hotkey_stop") or "f10"
         self.hotkey_show = self.cfg.get("hotkey_show") or "f6"
-        self.trigger_key = self.cfg.get("trigger_key") or "1"
+
+        # 多监控组：每组独立区域 / 样本 / 参数 / 触发键
+        self.groups = self._load_groups()
+        self.current_group = 0
+        self.region = self.groups[0].get("region")
+        self.trigger_key = self.groups[0].get("trigger_key") or "1"
 
         self.running = False
         self.stop_flag = False
@@ -516,6 +523,9 @@ class PoeOcrApp(ctk.CTk):
         self._shot_seq = 0
         self._last_img = None
         self._preview_photo = None
+        # 抓屏互斥：ImageGrab 并发申请桌面 DC 会抢 GDI，容易拿到全黑图。
+        # 多组是顺序抓的，这把锁只防界面预览/测一次与后台线程撞车。
+        self._grab_lock = threading.Lock()
         # 样本库：每项 = {path, arr, img, w, h, photo}
         self._samples = []
 
@@ -647,25 +657,116 @@ class PoeOcrApp(ctk.CTk):
             log.exception("读取配置失败: %s", e)
         return dict(DEFAULT_CONFIG)
 
+    # ------------------------------------------------ 监控组
+    @staticmethod
+    def _blank_group(i):
+        return {
+            "name": "组 %d" % (i + 1),
+            "region": None,
+            "target": "1",
+            "interval": 500,
+            "cooldown": 1000,
+            "threshold": 0.80,
+            "mode": "template",
+            "edge": False,
+            "trigger_key": "1",
+            "enabled": True,
+            "samples": [],
+            "last_hit": False,
+            "last_press_ts": 0.0,
+            "hit_count": 0,
+        }
+
+    def _load_groups(self):
+        """读多组配置；没有 groups 字段就从旧版单组字段迁移成组 1。"""
+        raw = self.cfg.get("groups")
+        if not isinstance(raw, list) or not raw:
+            raw = [{
+                "region": self.cfg.get("region"),
+                "target": self.cfg.get("target") or "1",
+                "interval": self.cfg.get("interval") or 500,
+                "cooldown": self.cfg.get("cooldown") or 1000,
+                "threshold": self.cfg.get("threshold") or 0.80,
+                "mode": self.cfg.get("mode") or "template",
+                "edge": bool(self.cfg.get("edge", False)),
+                "trigger_key": self.cfg.get("trigger_key") or "1",
+            }]
+        groups = []
+        for i, g in enumerate(raw[:MAX_GROUPS]):
+            base = self._blank_group(i)
+            if isinstance(g, dict):
+                for k, v in g.items():
+                    if k in base:
+                        base[k] = v
+                base["name"] = g.get("name") or base["name"]
+            try:
+                base["threshold"] = float(base["threshold"])
+            except Exception:
+                base["threshold"] = 0.80
+            for k, dv in (("interval", 500), ("cooldown", 1000)):
+                try:
+                    base[k] = int(base[k])
+                except Exception:
+                    base[k] = dv
+            base["target"] = str(base["target"] or "1")
+            base["trigger_key"] = str(base["trigger_key"] or "1")
+            base["samples"] = []
+            groups.append(base)
+        while len(groups) < 2:
+            groups.append(self._blank_group(len(groups)))
+        return groups
+
+    def _collect_current_group(self):
+        """把界面上的值写回当前组：切组、保存配置、开始监测前都要调。"""
+        if not hasattr(self, "e_target"):
+            return
+        try:
+            g = self.groups[self.current_group]
+            g["region"] = self.region
+            g["samples"] = self._samples
+            g["trigger_key"] = self.trigger_key
+            g["target"] = self.e_target.get().strip() or "1"
+            g["interval"] = self._safe_int(self.e_interval.get(), 500)
+            g["cooldown"] = self._safe_int(self.e_cooldown.get(), 1000)
+            g["threshold"] = self._safe_float(self.e_threshold.get(), 0.80)
+            g["mode"] = self.var_mode.get()
+            g["edge"] = bool(self.var_edge.get())
+        except Exception:
+            log.exception("同步当前组参数失败")
+
+    @staticmethod
+    def _group_to_json(g):
+        return {k: v for k, v in g.items()
+                if k not in ("samples", "last_hit", "last_press_ts", "hit_count")}
+
     def _save_config(self):
         try:
+            self._collect_current_group()
             data = dict(self.cfg)
+            g0 = self.groups[0]
             data.update({
                 "hotkey_start": self.hotkey_start,
                 "hotkey_stop": self.hotkey_stop,
                 "hotkey_show": self.hotkey_show,
-                "trigger_key": self.trigger_key,
-                "region": self.region,
-                "target": self.e_target.get().strip(),
-                "interval": self._safe_int(self.e_interval.get(), 500),
-                "cooldown": self._safe_int(self.e_cooldown.get(), 1000),
-                "threshold": self._safe_float(self.e_threshold.get(), 0.80),
-                "mode": self.var_mode.get(),
-                "edge": bool(self.var_edge.get()),
-                "save_shots": bool(self.var_save_shots.get()),
-                "hide_on_run": bool(self.var_hide.get()),
-                "hide_after_stop": bool(self.var_hide_after_stop.get()),
-                "topmost": bool(self.var_top.get()),
+                "groups": [self._group_to_json(g) for g in self.groups],
+                # 旧字段仍指向组 1，保持向后兼容
+                "trigger_key": g0["trigger_key"],
+                "region": g0["region"],
+                "target": g0["target"],
+                "interval": g0["interval"],
+                "cooldown": g0["cooldown"],
+                "threshold": g0["threshold"],
+                "mode": g0["mode"],
+                "edge": g0["edge"],
+                "save_shots": bool(self.var_save_shots.get())
+                if hasattr(self, "var_save_shots") else bool(self.cfg.get("save_shots")),
+                "hide_on_run": bool(self.var_hide.get())
+                if hasattr(self, "var_hide") else bool(self.cfg.get("hide_on_run", True)),
+                "hide_after_stop": bool(self.var_hide_after_stop.get())
+                if hasattr(self, "var_hide_after_stop")
+                else bool(self.cfg.get("hide_after_stop", True)),
+                "topmost": bool(self.var_top.get())
+                if hasattr(self, "var_top") else bool(self.cfg.get("topmost", True)),
                 "geometry": self.geometry(),
             })
             with open(CONFIG_PATH, "w", encoding="utf-8") as f:
@@ -708,6 +809,19 @@ class PoeOcrApp(ctk.CTk):
                       fg_color=CARD2, hover_color="#3A3040", border_width=1,
                       border_color=GOLD_DIM, text_color=GOLD_DIM,
                       command=self._open_log).pack(side="right", pady=(6, 0))
+
+        # 监控组切换（可同时跑多组，各自独立判定、各自按自己的键）
+        gt = ctk.CTkFrame(root, fg_color=CARD, corner_radius=10)
+        gt.pack(fill="x", pady=(8, 0))
+        gti = ctk.CTkFrame(gt, fg_color="transparent")
+        gti.pack(fill="x", padx=12, pady=8)
+        ctk.CTkLabel(gti, text="监控组", font=FONT_LABEL, text_color=TEXT_DIM,
+                     width=56, anchor="w").pack(side="left")
+        self.group_tabs = ctk.CTkFrame(gti, fg_color="transparent")
+        self.group_tabs.pack(side="left")
+        self.group_tip = ctk.CTkLabel(gti, text="每组独立区域与按键", font=FONT_SMALL,
+                                      text_color=GOLD_DIM, anchor="w")
+        self.group_tip.pack(side="left", padx=(10, 0))
 
         # 快捷键条
         hk = ctk.CTkFrame(root, fg_color=CARD, corner_radius=10)
@@ -962,6 +1076,7 @@ class PoeOcrApp(ctk.CTk):
         self.lbl_hint = ctk.CTkLabel(root, text="", font=FONT_MONO_S,
                                      text_color=GOLD_DIM, anchor="w")
         self.lbl_hint.pack(fill="x", pady=(0, 2))
+        self._refresh_group_tabs()
         self._refresh_hint()
 
     def _tk_exception(self, exc_type, exc, tb):
@@ -980,6 +1095,96 @@ class PoeOcrApp(ctk.CTk):
         except Exception as e:
             log.exception("打开日志失败: %s", e)
             self.set_status("打开日志失败: %s" % e, "#E06060")
+
+    # ------------------------------------------------ 组切换
+    def _refresh_group_tabs(self):
+        sig = tuple([self.running] + [
+            (i, g.get("name"), bool(g.get("region")), g.get("hit_count"))
+            for i, g in enumerate(self.groups)])
+        if sig == getattr(self, "_tabs_sig", None):
+            return
+        self._tabs_sig = sig
+        try:
+            for w in self.group_tabs.winfo_children():
+                w.destroy()
+        except Exception:
+            pass
+        for i, g in enumerate(self.groups):
+            active = (i == self.current_group)
+            text = g.get("name") or ("组 %d" % (i + 1))
+            if not g.get("region"):
+                text += " · 未设"
+            elif g.get("hit_count"):
+                text += " · %d次" % g["hit_count"]
+            ctk.CTkButton(
+                self.group_tabs, text=text, width=108, height=30, font=FONT_SMALL,
+                fg_color=RED if active else CARD2,
+                hover_color=RED_HOVER if active else "#3A3040",
+                border_width=1, border_color=GOLD if active else GOLD_DIM,
+                text_color="#F5EFE3" if active else TEXT_DIM,
+                state="disabled" if self.running else "normal",
+                command=lambda k=i: self._switch_group(k)).pack(side="left", padx=(0, 6))
+        if len(self.groups) < MAX_GROUPS:
+            ctk.CTkButton(
+                self.group_tabs, text="＋", width=40, height=30, font=FONT_BTN,
+                fg_color="transparent", hover_color=CARD2, border_width=1,
+                border_color=GOLD_DIM, text_color=GOLD,
+                state="disabled" if self.running else "normal",
+                command=self._add_group).pack(side="left")
+
+    def _switch_group(self, idx):
+        if idx < 0 or idx >= len(self.groups) or idx == self.current_group:
+            return
+        if self.running:
+            self.set_status("监测中不能切组，先按停止", ORANGE)
+            return
+        self._collect_current_group()
+        self.current_group = idx
+        self._apply_group_ui(idx)
+        self._refresh_group_tabs()
+        self.set_status("已切换到 %s" % self.groups[idx]["name"], TEXT_DIM)
+
+    def _add_group(self):
+        if self.running:
+            self.set_status("监测中不能加组，先按停止", ORANGE)
+            return
+        if len(self.groups) >= MAX_GROUPS:
+            self.set_status("最多 %d 组" % MAX_GROUPS, ORANGE)
+            return
+        self._collect_current_group()
+        self.groups.append(self._blank_group(len(self.groups)))
+        self._save_config()
+        self._switch_group(len(self.groups) - 1)
+        self._refresh_group_tabs()
+
+    def _apply_group_ui(self, idx):
+        g = self.groups[idx]
+        self.region = g.get("region")
+        self.trigger_key = g.get("trigger_key") or "1"
+
+        for entry, val in ((self.e_target, g.get("target") or "1"),
+                           (self.e_interval, str(g.get("interval") or 500)),
+                           (self.e_cooldown, str(g.get("cooldown") or 1000)),
+                           (self.e_threshold, "%.2f" % float(g.get("threshold") or 0.80))):
+            entry.delete(0, "end")
+            entry.insert(0, val)
+
+        mode = g.get("mode") or "template"
+        self.var_mode.set(mode)
+        self.seg_mode.set("样本比对" if mode == "template" else "OCR 识别")
+        self._update_mode_hint(mode)
+        self.var_edge.set(bool(g.get("edge", False)))
+        self.lbl_trigger.configure(text=self.trigger_key or "未设置")
+        self._refresh_region_label()
+        self._load_samples(quiet=True)
+        if self.region:
+            self.after(120, self._preview_region)
+        else:
+            try:
+                self.lbl_preview.configure(image="", text="（框选后显示）")
+            except Exception:
+                pass
+            self._last_img = None
 
     def _refresh_hint(self):
         self.lbl_hint.configure(
@@ -1002,33 +1207,18 @@ class PoeOcrApp(ctk.CTk):
             pass
 
     def _apply_config(self):
-        self.e_target.insert(0, str(self.cfg.get("target") or "1"))
-        try:
-            th_text = "%.2f" % float(self.cfg.get("threshold") or 0.80)
-        except Exception:
-            th_text = "0.80"
-        self.e_threshold.insert(0, th_text)
-        self.e_interval.insert(0, str(self.cfg.get("interval") or 500))
-        self.e_cooldown.insert(0, str(self.cfg.get("cooldown") or 1000))
         self.lbl_hk_start.configure(text=self.hotkey_start)
         self.lbl_hk_stop.configure(text=self.hotkey_stop)
         self.lbl_hk_show.configure(text=self.hotkey_show)
-        self.lbl_trigger.configure(text=self.trigger_key or "未设置")
         self.var_hide.set(bool(self.cfg.get("hide_on_run", True)))
         self.var_top.set(bool(self.cfg.get("topmost", True)))
-        self.var_edge.set(bool(self.cfg.get("edge", False)))
         self.var_save_shots.set(bool(self.cfg.get("save_shots", False)))
         self.var_hide_after_stop.set(bool(self.cfg.get("hide_after_stop", True)))
 
-        mode = self.cfg.get("mode", "template")
-        self.var_mode.set(mode)
-        self.seg_mode.set("样本比对" if mode == "template" else "OCR 识别")
-        self._update_mode_hint(mode)
+        self._apply_group_ui(self.current_group)
+        self._load_all_groups_samples()
+        self._refresh_group_tabs()
 
-        if self.region:
-            self._refresh_region_label()
-            self.after(200, self._preview_region)
-        self._load_samples(quiet=True)
         if not self.region:
             self.set_status("就绪：框选区域 → 把数字调到目标值时「采集样本」→ 开始监测", TEXT_DIM)
         elif not self._samples:
@@ -1117,17 +1307,12 @@ class PoeOcrApp(ctk.CTk):
         except Exception:
             log.exception("清理旧样本失败")
         self._samples = []
+        self.groups[self.current_group]["samples"] = self._samples
         self._rebuild_sample_strip()
 
     def _grab(self):
-        if not self.region:
-            return None
-        x, y, w, h = self.region
-        try:
-            return ImageGrab.grab(bbox=(int(x), int(y), int(x + w), int(y + h)))
-        except Exception as e:
-            log.exception("截图失败: %s", e)
-            return None
+        """抓当前组的区域（界面预览 / 采集样本 / 测一次用）。"""
+        return self._grab_region(self.region)
 
     def _fit_image(self, img, max_w, max_h):
         ratio = min(max_w / max(1, img.width), max_h / max(1, img.height), 4.0)
@@ -1147,11 +1332,21 @@ class PoeOcrApp(ctk.CTk):
         except Exception as e:
             log.exception("预览失败: %s", e)
 
-    # ------------------------------------------------ 样本库（可多张）
-    def _sample_files(self):
+    # ------------------------------------------------ 样本库（每组独立，可多张）
+    def _group_sample_dir(self, gi=None):
+        gi = self.current_group if gi is None else gi
+        d = os.path.join(SAMPLE_DIR, "g%d" % (gi + 1))
         try:
-            files = sorted(f for f in os.listdir(SAMPLE_DIR) if f.lower().endswith(".png"))
-            return [os.path.join(SAMPLE_DIR, f) for f in files]
+            os.makedirs(d, exist_ok=True)
+        except Exception:
+            log.exception("创建样本目录失败: %s", d)
+        return d
+
+    def _sample_files(self, gi=None):
+        d = self._group_sample_dir(gi)
+        try:
+            files = sorted(f for f in os.listdir(d) if f.lower().endswith(".png"))
+            return [os.path.join(d, f) for f in files]
         except Exception:
             return []
 
@@ -1211,7 +1406,7 @@ class PoeOcrApp(ctk.CTk):
         try:
             name = "sample_%s_%03d.png" % (
                 datetime.now().strftime("%Y%m%d_%H%M%S.%f")[:-3], len(self._samples) + 1)
-            path = os.path.join(SAMPLE_DIR, name)
+            path = os.path.join(self._group_sample_dir(), name)
             img.save(path)
             self._add_sample_entry(path, img)
             self.lbl_result.configure(
@@ -1225,24 +1420,60 @@ class PoeOcrApp(ctk.CTk):
             log.exception("采集样本失败")
             self.set_status("采集样本失败: %s" % e, "#E06060")
 
+    def _migrate_legacy_samples(self):
+        """旧版样本：samples 根目录 png / 单样本文件 → 组 1 目录。只做一次。"""
+        if self.current_group != 0:
+            return
+        try:
+            legacy = [os.path.join(SAMPLE_DIR, f) for f in os.listdir(SAMPLE_DIR)
+                      if f.lower().endswith(".png")]
+        except Exception:
+            legacy = []
+        for p in legacy:
+            try:
+                shutil.move(p, os.path.join(self._group_sample_dir(0),
+                                            "sample_legacy_%s" % os.path.basename(p)))
+                log.info("旧样本已迁移到组 1: %s", p)
+            except Exception:
+                log.exception("迁移旧样本失败: %s", p)
+        try:
+            if not self._sample_files(0) and os.path.exists(SAMPLE_PATH):
+                img = Image.open(SAMPLE_PATH).convert("RGB")
+                path = os.path.join(self._group_sample_dir(0), "sample_legacy_001.png")
+                img.save(path)
+                os.remove(SAMPLE_PATH)
+                log.info("旧单样本已迁移: %s", path)
+        except Exception:
+            log.exception("迁移旧单样本失败")
+
+    @staticmethod
+    def _read_samples(gi):
+        """从磁盘读某一组的样本（不含缩略图，给后台组用）。"""
+        out = []
+        d = os.path.join(SAMPLE_DIR, "g%d" % (gi + 1))
+        try:
+            files = sorted(f for f in os.listdir(d) if f.lower().endswith(".png"))
+        except Exception:
+            return out
+        for f in files[:MAX_SAMPLES]:
+            path = os.path.join(d, f)
+            try:
+                img = Image.open(path).convert("RGB")
+                out.append({"path": path, "img": img.copy(), "w": img.width,
+                            "h": img.height, "arr": to_gray_array(img), "photo": None})
+            except Exception:
+                log.exception("读取样本失败: %s", path)
+        return out
+
     def _load_samples(self, quiet=False):
         try:
-            # 旧版单样本迁移
-            files = self._sample_files()
-            if not files and os.path.exists(SAMPLE_PATH):
-                try:
-                    img = Image.open(SAMPLE_PATH).convert("RGB")
-                    path = os.path.join(SAMPLE_DIR, "sample_legacy_001.png")
-                    img.save(path)
-                    os.remove(SAMPLE_PATH)
-                    files = self._sample_files()
-                    log.info("旧样本已迁移到样本库: %s", path)
-                except Exception:
-                    log.exception("迁移旧样本失败")
+            self._migrate_legacy_samples()
+            entries = self._read_samples(self.current_group)
             self._samples = []
-            for path in files[:MAX_SAMPLES]:
-                img = Image.open(path).convert("RGB")
-                self._add_sample_entry(path, img)
+            for s in entries:
+                s["photo"] = self._fit_image(s["img"], 88, 58)
+                self._samples.append(s)
+            self.groups[self.current_group]["samples"] = self._samples
             self._rebuild_sample_strip()
             if self._samples and not quiet:
                 self.set_status("已加载 %d 张样本" % len(self._samples), GREEN)
@@ -1250,6 +1481,18 @@ class PoeOcrApp(ctk.CTk):
         except Exception as e:
             log.exception("加载样本失败: %s", e)
             return False
+
+    def _load_all_groups_samples(self):
+        """启动时把所有组的样本都读进来，否则后台组会因“无样本”被跳过。"""
+        for i, g in enumerate(self.groups):
+            if i == self.current_group:
+                g["samples"] = self._samples
+                continue
+            try:
+                g["samples"] = self._read_samples(i)
+            except Exception:
+                log.exception("加载 %s 的样本失败", g.get("name"))
+                g["samples"] = []
 
     def _remove_sample(self, idx):
         if self.running:
@@ -1282,13 +1525,15 @@ class PoeOcrApp(ctk.CTk):
         except Exception:
             log.exception("清空样本失败")
         self._samples = []
+        self.groups[self.current_group]["samples"] = self._samples
         self._rebuild_sample_strip()
         self.set_status("样本库已清空", TEXT_DIM)
 
-    def _best_match(self, img):
-        """当前画面与样本库里每一张比对，取最高分。"""
+    def _best_match(self, img, samples=None):
+        """当前画面与指定组的样本逐张比对，取最高分。"""
+        samples = self._samples if samples is None else samples
         best = (-1.0, 0.0, 0.0, -1)
-        for i, s in enumerate(list(self._samples)):
+        for i, s in enumerate(list(samples)):
             try:
                 cur = to_gray_array(img, (s["w"], s["h"]))
                 score, ncc, iou = compare_images(s["arr"], cur)
@@ -1436,8 +1681,8 @@ class PoeOcrApp(ctk.CTk):
         conflicts = []
         if combo in others:
             conflicts.append("另一个快捷键")
-        if combo == self.trigger_key:
-            conflicts.append("触发键")
+        if combo in [g.get("trigger_key") for g in self.groups]:
+            conflicts.append("某个组的触发键")
         if conflicts:
             ok = messagebox.askyesno(
                 "快捷键冲突",
@@ -1468,10 +1713,22 @@ class PoeOcrApp(ctk.CTk):
             if not ok:
                 self.set_status("已取消", TEXT_DIM)
                 return
+        other = [g.get("name") for i, g in enumerate(self.groups)
+                 if i != self.current_group and g.get("trigger_key") == combo]
+        if other:
+            ok = messagebox.askyesno(
+                "触发键重复",
+                "%s 与 %s 的触发键相同，两组会按下同一个键。\n\n仍要使用吗？" %
+                (combo, "、".join(other)))
+            if not ok:
+                self.set_status("已取消", TEXT_DIM)
+                return
         self.trigger_key = combo
+        self.groups[self.current_group]["trigger_key"] = combo
         self.lbl_trigger.configure(text=combo)
         self._save_config()
-        self.set_status("触发键已设为: %s" % combo, GREEN)
+        self.set_status("%s 的触发键已设为: %s" %
+                        (self.groups[self.current_group]["name"], combo), GREEN)
 
     # ------------------------------------------------ 监听
     def _start_listener(self):
@@ -1561,45 +1818,94 @@ class PoeOcrApp(ctk.CTk):
     def _start(self):
         if self.running:
             return
-        if not self.region:
-            self.set_status("请先框选识别区域", "#E06060")
+        self._collect_current_group()
+
+        active = []
+        skipped = []
+        for i, g in enumerate(self.groups):
+            name = g.get("name") or ("组 %d" % (i + 1))
+            if not g.get("region"):
+                skipped.append(name)
+                continue
+            if not g.get("trigger_key"):
+                skipped.append("%s(无触发键)" % name)
+                continue
+            if g.get("mode") == "template" and not g.get("samples"):
+                skipped.append("%s(无样本)" % name)
+                continue
+            try:
+                interval = int(g.get("interval"))
+                cooldown = int(g.get("cooldown"))
+                threshold = float(g.get("threshold"))
+            except Exception:
+                skipped.append("%s(参数错误)" % name)
+                continue
+            if interval < 50 or interval > 10000 or cooldown < 0 or cooldown > 60000 \
+                    or not (0.3 <= threshold <= 1.0):
+                skipped.append("%s(参数超出范围)" % name)
+                continue
+            active.append({
+                "idx": i,
+                "name": name,
+                "region": list(g["region"]),
+                "samples": list(g.get("samples") or []),
+                "mode": g.get("mode") or "template",
+                "interval": interval,
+                "cooldown": cooldown,
+                "threshold": threshold,
+                "target": str(g.get("target") or "1"),
+                "trigger_key": g.get("trigger_key"),
+                "edge": bool(g.get("edge", False)),
+                "last_hit": False,
+                "last_press_ts": 0.0,
+                "hit_count": 0,
+            })
+
+        if not active:
+            if skipped:
+                self.set_status("没有可运行的组（%s）：先框选区域并采集样本" % "、".join(skipped),
+                                "#E06060")
+            else:
+                self.set_status("请先框选区域并采集样本", "#E06060")
             return
-        if not self.trigger_key:
-            self.set_status("请先录制触发键", "#E06060")
-            return
-        mode = self.var_mode.get()
-        if mode == "template" and not self._samples:
-            self.set_status("样本库是空的，请先点「采集样本」", "#E06060")
-            return
-        if mode == "ocr" and not ensure_ocr():
+
+        if any(g["mode"] == "ocr" for g in active) and not ensure_ocr():
             self.set_status("OCR 组件不可用: %s" % OCR_ERR, "#E06060")
             return
-        params, err = self._parse_params()
-        if err:
-            self.set_status(err, "#E06060")
-            return
-        interval, cooldown, target, threshold = params
 
         self._save_config()
         self.running = True
         self.stop_flag = False
         self._last_hit = False
         self._last_press_ts = 0.0
+        for g in self.groups:
+            g["hit_count"] = 0
+            g["last_hit"] = False
+            g["last_press_ts"] = 0.0
         self.btn_start.configure(state="disabled", fg_color=RED_DARK, text="监测中...")
         self.btn_pick.configure(state="disabled")
         self.btn_sample.configure(state="disabled")
         self.btn_clear_samples.configure(state="disabled")
         self.btn_test.configure(state="disabled")
-        self.set_status("监测中：每 %dms 判定一次，命中就按 [%s]" %
-                        (interval, self.trigger_key), GREEN)
-        log.info("启动 mode=%s region=%s interval=%s cooldown=%s threshold=%.2f target=%s trigger=%s edge=%s",
-                 mode, self.region, interval, cooldown, threshold, target,
-                 self.trigger_key, bool(self.var_edge.get()))
+        self._refresh_group_tabs()
+
+        if len(active) == 1:
+            a = active[0]
+            self.set_status("监测中：%s 每 %dms 判定一次，命中就按 [%s]" %
+                            (a["name"], a["interval"], a["trigger_key"]), GREEN)
+        else:
+            self.set_status("监测中：%d 组并行，各自独立判定与按键" % len(active), GREEN)
+        if skipped:
+            log.info("跳过的组: %s", skipped)
+            self.lbl_result.configure(text="未参与运行的组: %s" % "、".join(skipped),
+                                      text_color=ORANGE)
+        log.info("启动 active=%s skipped=%s",
+                 [(a["name"], a["region"], a["trigger_key"], a["mode"]) for a in active],
+                 skipped)
 
         self.worker = threading.Thread(
             target=self._worker,
-            args=(mode, interval, cooldown, target, threshold, bool(self.var_edge.get()),
-                  bool(self.var_save_shots.get())),
+            args=(active, bool(self.var_save_shots.get())),
             daemon=True)
         self.worker.start()
 
@@ -1637,8 +1943,7 @@ class PoeOcrApp(ctk.CTk):
         self.btn_sample.configure(state="normal")
         self.btn_clear_samples.configure(state="normal")
         self.btn_test.configure(state="normal")
-
-        # 关键：默认不要把窗口弹回来——lift/topmost 会把游戏顶到后台
+        self._refresh_group_tabs()
         was_hidden = (not self._window_visible()) or (self._hide_job is not None)
         if self._hide_job is not None:
             try:
@@ -1687,10 +1992,11 @@ class PoeOcrApp(ctk.CTk):
         except Exception as e:
             log.exception("切换界面失败: %s", e)
 
-    def _press_trigger(self):
+    def _press_trigger(self, key=None):
+        key = key or self.trigger_key
         try:
             self._injecting = True
-            keys = str_to_keys(self.trigger_key)
+            keys = str_to_keys(key)
             if not keys:
                 return
             kb = keyboard.Controller()
@@ -1703,73 +2009,103 @@ class PoeOcrApp(ctk.CTk):
             kb.release(main)
             for k in reversed(mods):
                 kb.release(k)
-            log.info("已触发按键 %s", self.trigger_key)
+            log.info("已触发按键 %s", key)
         except Exception as e:
             log.exception("模拟按键失败: %s", e)
         finally:
             time.sleep(0.02)
             self._injecting = False
 
-    def _worker(self, mode, interval, cooldown, target, threshold, edge, save_shots):
+    def _grab_region(self, region):
+        if not region:
+            return None
+        x, y, w, h = region
         try:
-            loop = asyncio.new_event_loop() if mode == "ocr" else None
-            asyncio.set_event_loop(loop) if loop else None
-            hit_count = 0
-            loop_count = 0
-            last_hit = False
+            with self._grab_lock:
+                return ImageGrab.grab(bbox=(int(x), int(y), int(x + w), int(y + h)))
+        except Exception as e:
+            log.exception("截图失败 %s: %s", region, e)
+            return None
+
+    def _worker(self, groups, save_shots):
+        """多个监控组并行：共用一条线程，各组按自己的间隔到点就判定一次。"""
+        try:
+            need_ocr = any(g["mode"] == "ocr" for g in groups)
+            loop = asyncio.new_event_loop() if need_ocr else None
+            if loop:
+                asyncio.set_event_loop(loop)
+
+            next_due = {g["idx"]: 0.0 for g in groups}
+            rounds = {g["idx"]: 0 for g in groups}
 
             while not self.stop_flag:
-                t0 = time.time()
-                img = self._grab()
-                if img is None:
-                    time.sleep(interval / 1000.0)
+                now = time.time()
+                due = min(next_due.values())
+                if due > now:
+                    # 睡到最近的组到期，期间每 40ms 检查一次停止标志
+                    time.sleep(min(0.04, due - now))
                     continue
 
-                hit = False
-                detail = ""
-                if mode == "template":
-                    if not self._samples:
-                        time.sleep(interval / 1000.0)
+                for g in groups:
+                    if self.stop_flag:
+                        break
+                    if next_due[g["idx"]] > time.time():
                         continue
-                    score, ncc, iou, idx = self._best_match(img)
-                    hit = score >= threshold
-                    detail = "sim %.2f (#%d)" % (score, idx + 1)
-                else:
-                    try:
-                        text = ocr_pil_image(img, loop)
-                        if not text.strip():
-                            text = ocr_pil_image(img, loop, invert=True)
-                        nums, norm = extract_numbers(text)
-                        hit = value_matches(nums, norm, target)
-                        detail = repr(text)[:40]
-                    except Exception as e:
-                        log.exception("OCR 失败: %s", e)
 
-                loop_count += 1
-                if hit:
-                    now = time.time()
-                    should = (not last_hit) if edge else ((now - self._last_press_ts) * 1000 >= cooldown)
-                    if should:
-                        self._press_trigger()
-                        self._last_press_ts = time.time()
-                        hit_count += 1
-                        if save_shots:
-                            self._write_shot(img, "hit")
-                        self._update_ui_async(img, mode, True, detail, hit_count, threshold, target)
+                    t0 = time.time()
+                    next_due[g["idx"]] = t0 + g["interval"] / 1000.0
+                    rounds[g["idx"]] += 1
+                    gi = g["idx"]
+
+                    img = self._grab_region(g["region"])
+                    if img is None:
+                        continue
+
+                    hit = False
+                    detail = ""
+                    if g["mode"] == "template":
+                        if not g["samples"]:
+                            continue
+                        score, ncc, iou, sidx = self._best_match(img, g["samples"])
+                        hit = score >= g["threshold"]
+                        detail = "sim %.2f (#%d)" % (score, sidx + 1)
                     else:
-                        self._update_ui_async(img, mode, True, detail, hit_count, threshold, target)
-                elif loop_count == 1 or loop_count % 6 == 0 or last_hit:
-                    self._update_ui_async(img, mode, False, detail, hit_count, threshold, target)
+                        try:
+                            text = ocr_pil_image(img, loop)
+                            if not text.strip():
+                                text = ocr_pil_image(img, loop, invert=True)
+                            nums, norm = extract_numbers(text)
+                            hit = value_matches(nums, norm, g["target"])
+                            detail = repr(text)[:40]
+                        except Exception as e:
+                            log.exception("[%s] OCR 失败: %s", g["name"], e)
 
-                last_hit = hit
-                if loop_count % 30 == 0:
-                    log.info("轮次 %d hit=%s %s", loop_count, hit, detail)
+                    if hit:
+                        now2 = time.time()
+                        if g["edge"]:
+                            should = not g["last_hit"]
+                        else:
+                            should = (now2 - g["last_press_ts"]) * 1000 >= g["cooldown"]
+                        if should:
+                            self._press_trigger(g["trigger_key"])
+                            g["last_press_ts"] = time.time()
+                            g["hit_count"] += 1
+                            if save_shots:
+                                self._write_shot(img, "hit_%s" % g["name"])
+                            log.info("[%s] 命中 → 按 %s（第 %d 次）",
+                                     g["name"], g["trigger_key"], g["hit_count"])
+                        self._update_ui_async(gi, img, g, True, detail)
+                    elif rounds[gi] == 1 or rounds[gi] % 6 == 0 or g["last_hit"]:
+                        self._update_ui_async(gi, img, g, False, detail)
 
-                elapsed = (time.time() - t0) * 1000
-                wait = max(30, interval - elapsed)
-                end = time.time() + wait / 1000.0
-                while time.time() < end and not self.stop_flag:
-                    time.sleep(min(0.05, max(0.005, end - time.time())))
+                    g["last_hit"] = hit
+                    if rounds[gi] % 30 == 0:
+                        log.info("[%s] 轮次 %d hit=%s %s",
+                                 g["name"], rounds[gi], hit, detail)
+
+                    elapsed = (time.time() - t0) * 1000
+                    if elapsed < 30:
+                        time.sleep(0.01)
 
             if loop:
                 loop.close()
@@ -1778,27 +2114,37 @@ class PoeOcrApp(ctk.CTk):
         finally:
             self.after(0, self._after_worker_exit)
 
-    def _update_ui_async(self, img, mode, hit, detail, hit_count, threshold, target):
+    def _update_ui_async(self, gi, img, g, hit, detail):
+        """只有「当前显示的组」才刷新预览与结果，其余组只更新标签计数。"""
         def upd():
             try:
+                self.groups[gi]["hit_count"] = g["hit_count"]
+                if gi != self.current_group:
+                    self._refresh_group_tabs()
+                    return
                 self._preview_region(img)
-                if mode == "template":
-                    self.lbl_ocr_text.configure(text="相似度: %s" % detail.replace("sim ", ""))
+                if g["mode"] == "template":
+                    self.lbl_ocr_text.configure(text="[%s] 相似度: %s" % (g["name"], detail.replace("sim ", "")))
                     if hit:
                         self.lbl_result.configure(
-                            text="命中 ✓  已触发 %d 次 (阈值 %.2f)" % (hit_count, threshold),
+                            text="[%s] 命中 ✓  已触发 %d 次 (阈值 %.2f)" %
+                                 (g["name"], g["hit_count"], g["threshold"]),
                             text_color=GREEN)
                     else:
                         self.lbl_result.configure(
-                            text="未命中 (阈值 %.2f)" % threshold, text_color=TEXT_DIM)
+                            text="[%s] 未命中 (阈值 %.2f)" % (g["name"], g["threshold"]),
+                            text_color=TEXT_DIM)
                 else:
-                    self.lbl_ocr_text.configure(text="OCR: %s" % detail)
+                    self.lbl_ocr_text.configure(text="[%s] OCR: %s" % (g["name"], detail))
                     if hit:
                         self.lbl_result.configure(
-                            text="命中 %s ✓  已触发 %d 次" % (target, hit_count),
+                            text="[%s] 命中 %s ✓  已触发 %d 次" %
+                                 (g["name"], g["target"], g["hit_count"]),
                             text_color=GREEN)
                     else:
-                        self.lbl_result.configure(text="未命中", text_color=TEXT_DIM)
+                        self.lbl_result.configure(text="[%s] 未命中" % g["name"],
+                                                  text_color=TEXT_DIM)
+                self._refresh_group_tabs()
             except Exception:
                 pass
         try:
