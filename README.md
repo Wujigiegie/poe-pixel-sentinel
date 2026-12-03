@@ -4,7 +4,7 @@
 
 典型的用法：POE2 里某个计数到 `1` 时喝药、某个图标亮起时按技能键——手不用一直盯着。
 
-> 本项目是 [poe-craft-tool](../) 仓库下的独立子项目，与做装工具互不依赖。
+> 本项目是独立仓库，与做装工具 [poe-craft-tool](https://github.com/Wujigiegie/poe-craft-tool) 互不依赖，两者只是同属 POE 系列工具。
 
 ---
 
