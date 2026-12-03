@@ -101,6 +101,7 @@ SAMPLE_DIR = os.path.join(APP_DIR, "samples")
 SAMPLE_PATH = os.path.join(APP_DIR, "sample_region.png")   # 旧版单样本，启动时迁移
 SHOW_FLAG = os.path.join(APP_DIR, "show.flag")             # 外部请求显示界面的标记
 WIN_TITLE = "POE 图像识别触发器"
+APP_USER_MODEL_ID = "Wujigiegie.Poe2OcrTrigger"   # 任务栏身份，须与快捷方式里的 AppID 一致
 MAX_SAMPLES = 6
 MAX_GROUPS = 3
 WIN_W = 660
@@ -176,6 +177,22 @@ def enable_dpi_awareness():
             ctypes.windll.user32.SetProcessDPIAware()
         except Exception:
             pass
+
+
+def set_app_user_model_id():
+    """给本进程一个独立身份。
+
+    源码方式跑时进程是 pythonw.exe，Windows 默认按可执行文件分组，
+    任务栏按钮就会显示成“Python”和解释器图标；固定到任务栏固定的是
+    python.exe，名字和图标都改不掉。设置显式 AppUserModelID 后，
+    任务栏改用窗口标题 + 窗口图标（iconbitmap 设的 app.ico）来显示。
+    必须赶在创建任何窗口之前调用。
+    """
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)
+        log.info("AppUserModelID = %s", APP_USER_MODEL_ID)
+    except Exception as e:
+        log.warning("设置 AppUserModelID 失败：%s", e)
 
 
 # ---------------------------------------------------------------- OCR（仅多位数字模式）
@@ -562,15 +579,46 @@ class PoeOcrApp(ctk.CTk):
         if os.path.exists(ico):
             try:
                 self.iconbitmap(ico)
-                return
             except Exception as e:
                 log.warning("iconbitmap 失败，退回 iconphoto: %s", e)
+            else:
+                self._set_native_icon(ico)
+                return
         try:
             photos = [ImageTk.PhotoImage(draw_app_icon(s)) for s in (16, 32, 48, 64, 128, 256)]
             self._icon_photos = photos
             self.iconphoto(True, *photos)
         except Exception as e:
             log.warning("设置窗口图标失败: %s", e)
+
+    def _set_native_icon(self, ico):
+        """把 app.ico 直接塞进窗口的 ICON_BIG / ICON_SMALL。
+
+        Tk 的 iconbitmap 设的是窗口类图标；Win10/11 任务栏按钮读的是
+        ICON_BIG，源码方式运行时还可能退回 pythonw.exe 的图标，于是
+        任务栏显示成默认的 Python 图标。这里用 WM_SETICON 显式覆盖。
+        """
+        try:
+            u = ctypes.windll.user32
+            u.LoadImageW.restype = ctypes.c_void_p
+            u.LoadImageW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint,
+                                     ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+            u.SendMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint,
+                                       ctypes.c_size_t, ctypes.c_void_p]
+            IMAGE_ICON, LR_LOADFROMFILE, LR_DEFAULTSIZE = 1, 0x10, 0x40
+            hwnd = u.GetParent(self.winfo_id())
+            hicon = u.LoadImageW(0, ico, IMAGE_ICON, 0, 0,
+                                 LR_LOADFROMFILE | LR_DEFAULTSIZE)
+            if not hicon:
+                log.warning("LoadImageW 返回空，任务栏图标未能覆盖")
+                return
+            self._hicon = hicon                       # 保住句柄，防止被回收
+            WM_SETICON = 0x0080
+            u.SendMessageW(hwnd, WM_SETICON, 1, hicon)   # ICON_BIG
+            u.SendMessageW(hwnd, WM_SETICON, 0, hicon)   # ICON_SMALL
+            log.info("任务栏大/小图标已设为 app.ico")
+        except Exception as e:
+            log.warning("设置任务栏图标失败: %s", e)
 
     def _startup_flash(self):
         try:
@@ -2182,6 +2230,7 @@ class PoeOcrApp(ctk.CTk):
 
 def main():
     enable_dpi_awareness()
+    set_app_user_model_id()
 
     # 已经有实例在跑？把它的窗口叫出来，本进程直接退出。
     # 这样“找不到界面”时，再双击一次启动图标就能找回来。
