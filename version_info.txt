@@ -1,0 +1,32 @@
+VSVersionInfo(
+  ffi=FixedFileInfo(
+    filevers=(1, 2, 1, 0),
+    prodvers=(1, 2, 1, 0),
+    mask=0x3f,
+    flags=0x0,
+    OS=0x40004,
+    fileType=0x1,
+    subtype=0x0,
+    date=(0, 0)
+  ),
+  kids=[
+    StringFileInfo(
+      [
+        StringTable(
+          '080404b0',
+          [
+            StringStruct('CompanyName', 'Wujigiegie'),
+            StringStruct('FileDescription', '流放之路 · 像素哨兵'),
+            StringStruct('FileVersion', '1.2.1.0'),
+            StringStruct('InternalName', 'PoePixelSentinel'),
+            StringStruct('LegalCopyright', 'Wujigiegie'),
+            StringStruct('OriginalFilename', 'PoePixelSentinel.exe'),
+            StringStruct('ProductName', '流放之路 · 像素哨兵'),
+            StringStruct('ProductVersion', '1.2.1.0')
+          ]
+        )
+      ]
+    ),
+    VarFileInfo([VarStruct('Translation', [2052, 1200])])
+  ]
+)

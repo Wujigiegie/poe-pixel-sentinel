@@ -6,9 +6,28 @@ logs/
 __pycache__/
 build/
 dist/
+备份/
+_旧版/
+配置包/
+OCR样本/
+
+# 打包产物与中间文件
 *.spec
 *.exe
+*.bak-*
+*.png
 
 # 个人配置：含屏幕绝对坐标，只提交示例
 ocr_trigger_config.json
 config.json
+
+# 临时日志 / 一次性诊断工具
+_run_console.log
+_run_err.log
+诊断_按键溯源.py
+诊断_按键溯源.bat
+OCR判定逻辑_讨论纪要.md
+
+# 旧名脚本 / 本地备份目录
+调试启动（控制台）.bat
+_taskbar_固定项备份/
