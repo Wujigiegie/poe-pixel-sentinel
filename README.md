@@ -1,139 +1,162 @@
-# POE PixelSentinel · 流放之路像素哨兵
+# PoePixelSentinel · Pixel Sentinel
 
-盯住屏幕上任意一块区域，定时截图 → 和样本比对（可选 OCR）→ 命中就自动按一下你指定的键。
+**English** | [简体中文](README.zh-CN.md)
 
-**它不绑定任何游戏或软件。** 名字里带 POE 是因为最初为它开发，但判定只看屏幕像素：不读内存、不注入进程、不挂钩子，所以只要能"看见"某个状态，就能拿它来触发按键——换一个场景，只要重新框选区域、重新采样本，程序本身不用改。
+> Watch any on-screen region on a timer, compare it against your samples (or read it with local OCR), and press a key automatically when the state you care about appears.
 
-## 能拿它做什么
+It does **not** depend on any particular game or app. The name carries "POE" because it started there, but detection only looks at screen pixels: it does **not** read game memory, inject into a process, or hook anything. If a state is visible on screen, you can trigger a keypress for it — switch to another scenario and just re-pick the region and re-capture samples; the program itself does not need to change.
 
-| 场景 | 盯什么 | 命中后 |
-| --- | --- | --- |
-| 技能 CD 好了自动补 buff | CD 转好那一帧的图标或数字 | 按 buff 键 |
-| 药剂、计时器走到 `1` | 数字 `1` 的像素 | 按喝药键 |
-| 血条 / 蓝条见底 | 条末端露出的底色 | 按药水键 |
-| 某个 buff 掉了要补 | buff 图标位的变化 | 按技能键 |
-| 弹窗 / 提示出现 | 提示框里的固定图案 | 按确认或关闭键 |
-| 游戏外的软件 | 某个状态图标 | 按快捷键 |
-
-最典型的用法：POE1 / POE2 里某个计数到 `1` 时喝药、某个图标亮起时按技能键，手不用一直盯着；放到别的游戏，就是技能冷却结束自动补 buff、状态结束自动续。
-
-> 与做装工具 [poe-craft-tool](https://github.com/Wujigiegie/poe-craft-tool) 是并列的两个独立项目，互不依赖。
+- Detailed guide (English): [`使用说明_EN.md`](使用说明_EN.md)
+- 详细使用说明（中文）: [`使用说明.md`](使用说明.md)
 
 ---
 
-## 功能
+## What it can do
 
-- **多区域并行监控**：最多 6 组，每组独立的区域、样本库、阈值、冷却和触发键，可同时盯着几个不同位置
-- **每组可单独启停**：配置和样本留着，取消勾选就暂停这一组，不用删掉重配
-- **组可增可删**：`＋` 加组、`－` 删当前组，删组会连同该组样本一起清理
-- **屏幕区域框选**：全屏遮罩拖一个框，松手生效，区域会记住
-- **多样本比对**：最多存 6 张样本，命中**任意一张**都触发，不用为同一目标的几种外观反复调参
-- **两种判定方式**：样本比对（默认）／ OCR 数字识别（可选，按需加载）
-- **热键全可自定义**：开始、停止、显示/隐藏界面，都支持录制，支持 `ctrl+shift+1` 这类组合
-- **触发键可自定义**：支持组合键
-- **后台运行**：开始后窗口自动隐藏；停止不弹窗、不抢焦点，游戏不会被打断
-- **不怕找不回窗口**：托盘图标、`F6` 显隐、再双击一次启动图标即把已有实例叫出来
-- **可选命中存图**：存最近 40 张，方便回看误判
-- **日志可自查、不会涨爆**：默认只记启动/停止/异常，单文件 512 KB × 4 份滚动；要看每次命中再勾「记录命中明细」
-
-## 为什么默认用样本比对，而不是 OCR
-
-不是参数没调好，是能力边界：
-
-| 输入 | Windows OCR | RapidOCR |
+| Scenario | What to watch | On hit |
 | --- | --- | --- |
-| `1` | 空 | 检测不到 |
-| `7` | 空 | 检测不到 |
-| `12` | 空 | 检测不到 |
-| `12345` | `12345` | 正常 |
+| Buff ready, auto re-cast | The frame where a CD icon / number returns | Press the buff key |
+| Flask / timer reaches `1` | The pixel shape of that number | Press the flask key |
+| HP / mana drops low | The color exposed at the bar's end | Press the potion key |
+| A buff falls off | The change at that icon slot | Press the skill key |
+| A popup / prompt appears | A fixed pattern in the prompt box | Press confirm / close |
+| An app outside the game | A status icon in some software | Press a shortcut |
 
-两款引擎对**单个数字字符**都识别不出来，只有多位数才正常。所以：
+The most typical use in PoE1 / PoE2: drink when a counter reaches `1`, or press a skill when an icon lights up — you do not have to keep staring. In another game it becomes "re-buff when a cooldown ends" or "continue when a status ends".
 
-- 监测单个数字 → 用**样本比对**，把目标值那一帧存成样本
-- 监测 `0:47`、`1:10` 这类计时器 → 用 **OCR 识别**
+> A sibling of the crafting tool [poe-craft-tool](https://github.com/Wujigiegie/poe-craft-tool); the two are independent and do not depend on each other.
 
-## 环境
+---
 
-- Windows 10/11
-- Python 3.10+（开发时用 3.13）
+## Features
+
+- **Up to 6 monitored groups in parallel**: each group has its own region, sample library, threshold, interval, cooldown, trigger key, and enable switch.
+- **Per-group enable/disable**: keep all settings and samples, uncheck to pause that group instead of deleting it.
+- **Add / remove groups**: `＋` adds a group, `－` removes the current one; removing also clears that group's samples after confirmation.
+- **Screen region picker**: full-screen overlay, drag a box and release to apply; the region is remembered.
+- **Multi-sample matching**: up to 6 samples per group; matching **any one** triggers, so you do not need to re-tune for several looks of the same target.
+- **Three detection modes**:
+  - **Template** (default): pixel similarity against your samples; OCR stays unloaded.
+  - **OCR**: local Windows OCR for multi-digit values / timers; target present or absent, exact or contains match.
+  - **HP Level**: red-pixel ratio against a full-HP sample; triggers when HP drops below a line.
+- **Customizable hotkeys**: start, stop, show/hide can all be recorded, including combos like `ctrl+shift+1`.
+- **Customizable trigger key**: combos supported.
+- **Runs in the background**: the window hides after start; stopping does not pop a window or steal focus, so the game is not interrupted.
+- **Recoverable window**: tray icon, `F6` show/hide, or relaunching the executable calls the existing instance forward.
+- **Optional hit screenshots**: keeps the most recent 40 for reviewing false triggers.
+- **Rotating log**: default startup/stop/errors only; one file 512 KB × 4, capped around 2 MB. Enable "Log every hit" to record each detection.
+- **In-app language switch**: Chinese / English, applied immediately, settings preserved.
+
+---
+
+## Requirements
+
+- Windows 10 / 11
+- Python 3.10+ (developed on 3.13)
 
 ```bash
 pip install -r requirements.txt
 ```
 
-OCR 那组 `winrt-*` 是可选的：只有切到「OCR 识别」并真正识别时才会 import，不装也能正常用样本比对。
+The `winrt-*` packages are optional: they are imported only when you switch to the **OCR** mode and actually recognize text. Template and HP modes work without them.
 
-## 运行
+## Run
 
 ```bash
 python poe_pixel_sentinel.py
 ```
 
-或双击 `启动.bat`（无控制台）。排查问题用 `调试启动.bat`，报错会留在控制台。
+Or double-click `启动.bat` (no console). For troubleshooting use `调试启动.bat`, which keeps the console visible.
 
-## 打包
+## Four steps
 
-双击 `打包.bat`，或：
+1. **Select region** — click **Select Area**, drag a box over the number/icon you want to watch (frame only the target, avoid background glow and effects).
+2. **Capture sample** — when the screen shows the target state, click **＋ Sample**; capture several if the target has different looks.
+3. **Set trigger key** — click **Record Key** and press the key to trigger.
+4. **Start** — press `F7` or click **START**; the window hides automatically.
+
+Default hotkeys: `F7` start / `F10` stop / `F6` show-hide. All can be changed.
+
+---
+
+## Detection modes in detail
+
+### Template (default)
+
+Matches by appearance, not by reading text. Any captured sample that reaches the threshold triggers.
+
+**Why this is the default:** both Windows OCR and RapidOCR fail on **single digit characters** — `1`, `7`, `12` come back empty; only longer strings like `12345` read normally. This is a model limitation, not a tuning issue.
+
+Trade-off: the font, size, and position of the number must be stable. If it changes position/font, capture a few more samples to cover the looks.
+
+### OCR (optional)
+
+For a region that holds a string of digits, e.g. a timer like `0:47` or `1:10`. It triggers when the target text is read (or, in absent mode, when it is **not** read).
+
+- **Direction**: target present / target absent.
+- **Match mode**: **Exact** (a segment equals the target; letters ignore case) or **Contains** (target is a substring of a segment).
+- **Pre-processing**: an optional advanced pre-processing chain (denoise / contrast / sharpen / Otsu binarize), off by default. When off, the lightweight path (upscale → grayscale → contrast stretch) is used; sliders stay visible but disabled.
+- Single characters are still unreliable; do not use OCR to watch a single `1`.
+
+### HP Level
+
+Judges HP by the ratio of red pixels. Capture one full-HP sample; it triggers when the red ratio drops below the line (suggested 85–95% of full HP).
+
+---
+
+## Multi-group monitoring
+
+The top bar has group tabs: `Group 1` / `Group 2` / `＋` / `－`. Each group's region, sample library, detection mode, threshold, interval, cooldown, trigger key, and enable state are saved independently.
+
+- Up to 6 groups; tabs narrow automatically beyond 3, so `＋` / `－` stay visible.
+- A group without a region is marked "none" and skipped at start, no error.
+- The **enable** checkbox per group keeps all config but excludes that group from monitoring; the tab shows "disabled".
+- You cannot switch / add / delete groups while monitoring — stop first to avoid corrupting state.
+
+**Triggers are independent per group:** group 1 presses its own key on its own hit, group 2 presses its own; they do not have to match together. If two regions hit at the same time, the two keys are pressed in sequence, ~100 ms apart.
+
+### Why screenshots do not race each other
+
+On Windows, `ImageGrab` requests a desktop DC each time; multiple threads requesting it at once contend for GDI, and one group may get a fully black image and never hit again. All groups share **one background thread that grabs in order**: group 1 → judge → press → group 2 → judge → press. Only one screenshot runs at any moment. The UI thread's "Test" / preview also grabs, so an extra mutex queues every capture path and prevents collisions.
+
+The cost: the more groups, the longer one round takes. A region grab is roughly 15–30 ms; six groups at the same interval take about 100–180 ms per round. **Keep the interval at or above 300 ms**; different groups can use different intervals, scheduled by the next due one, so a slow group does not drag down a fast one.
+
+---
+
+## Logs
+
+The log is `logs\ocr_trigger.log`; the top-right **Log** button opens it directly.
+
+- **Rotating**: one file 512 KB, 4 kept (including the active one), capped around 2 MB.
+- **Lean by default**: only start, stop, add/remove group, errors. Every hit is not logged (an old build could write tens of thousands of lines in one session).
+- **Enable to troubleshoot**: check **Log every hit** to write each hit and a detection line every 30 rounds; uncheck after debugging.
+
+## Configuration
+
+`ocr_trigger_config.json` is created next to the program and stores region, samples, hotkeys, thresholds, etc. It **contains absolute screen coordinates and must not be committed to a public repo** (already excluded in `.gitignore`).
+
+## Known limits
+
+- **The game must be windowed / borderless.** Exclusive full-screen prevents the Windows capture API from reading the frame, and the overlay cannot float above it.
+- **Regions use absolute screen coordinates.** Move the window or change resolution and re-pick the region (old samples are cleared automatically when the size no longer matches).
+- **One shared capture thread**: many groups with too-small intervals crowd each other; per-round cost grows roughly linearly with group count.
+- **Single-character OCR is unreliable** — see above.
+- Display scaling other than 100% has coordinate conversion built in, but re-pick the region after changing the scaling ratio.
+
+## Build
+
+Double-click `打包.bat`, or:
 
 ```bash
-pyinstaller --noconfirm --clean --onefile --windowed ^
-  --name "流放之路像素哨兵" --icon app.ico --add-data "app.ico;." ^
+pyinstaller --noconfirm --clean --onefile --windowed \
+  --name "PoePixelSentinel" --icon app.ico --add-data "app.ico;." \
   --collect-all customtkinter --collect-all pystray poe_pixel_sentinel.py
 ```
 
-产物在 `dist\流放之路像素哨兵.exe`，单文件、不依赖 Python。
+The output is a single-file `dist\` executable that does not depend on Python.
 
-> `app.ico` 必须一起打包：CustomTkinter 会在窗口创建 200ms 后把图标换成它自带的蓝色方块，只有调用过 `iconbitmap()` 才会跳过；ico 不在包里就退回默认图标。
+> `app.ico` must be bundled: CustomTkinter swaps the window icon to its own blue square 200 ms after creation; only calling `iconbitmap()` skips that, so a missing ico falls back to the default icon.
 
-## 四步用起来
+## Disclaimer
 
-1. **框选区域** —— 点「框选屏幕区域」，把要监测的数字框进去（尽量只框数字本身，别把图标底光带进来）
-2. **采集样本** —— 等画面里正好显示成目标状态，点「＋ 采集样本」；不同外观就多采几张
-3. **设触发键** —— 点「录制触发键」，按下要触发的键
-4. **开始** —— 按 `F7` 或点「开始监测」，窗口自动隐藏
-
-默认热键：`F7` 开始 / `F10` 停止 / `F6` 显隐界面，都可以改。
-
-## 多组监控（同时盯多个位置）
-
-界面顶部有「监控组」一排标签：`组 1` / `组 2` / `＋` / `－`，点一下切过去，**区域、样本库、判定方式、阈值、间隔、冷却、触发键、启用状态都是各组独立保存的**，互不影响。
-
-- 最多 6 组；组数超过 3 个后标签自动收窄，`＋` `－` 始终留在可视区
-- `＋` 加一组，`－` 删掉当前组（会二次确认，连同该组样本一起删除，其他组不受影响）
-- 组没框选区域时标签上会标「未设」，开始监测时自动跳过，不报错
-- 每组上方有「启用本组」勾选：不勾选就保留全部配置，但不参与监测；标签上显示「停用」
-- 监测中不能切组、加组、删组，先按停止（避免运行中改配置导致状态错乱）
-
-**触发语义是"各自独立"**：组 1 命中按组 1 的键，组 2 命中按组 2 的键，两者不需要同时满足。如果两个区域同时命中，两个键会依次按下，中间隔 100ms 上下。
-
-### 为什么不会出现"两组同时截图抢屏幕"
-
-Windows 上 `ImageGrab` 每次都要申请一次桌面 DC，多线程同时申请会抢 GDI，典型症状是某一组拿到全黑图、从此一直不命中。
-
-这里多组共用**一条后台线程顺序抓**：截组 1 → 判定 → 按键 → 截组 2 → 判定 → 按键，任何时刻只有一次截图在跑。界面线程的"预览 / 测一次"也抓图，所以外面再包一把互斥锁，所有抓屏路径排队，不会撞车。
-
-代价是组数越多、单轮耗时越长：一次区域抓屏约 15~30ms，六组同间隔时一轮约 100~180ms。**建议间隔不低于 300ms**，不同组可以设不同间隔，调度按最近到期的那个走，慢组不会拖累快组。
-
-## 日志
-
-日志在 `logs\ocr_trigger.log`，标题栏「日志」按钮直接打开。
-
-- **滚动写入**：单文件 512 KB，保留 4 份（含正在写的那个），总量封顶约 2 MB，不会越跑越大
-- **默认精简**：只记录启动、停止、加组删组、异常；**每次命中不写日志**（以前一次挂机能刷出几万行）
-- **要排查再开**：勾选「记录命中明细」后，才会把每次命中、每 30 轮判定写进去；查完记得取消
-
-## 配置
-
-运行后在程序同目录生成 `ocr_trigger_config.json`，记录区域、样本、热键、阈值等。**含屏幕绝对坐标，不要提交到公开仓库**（`.gitignore` 已排除）。
-
-## 已知限制
-
-- **游戏必须是窗口化 / 无边框窗口**。独占全屏下 Windows 截图接口拿不到画面，遮罩也浮不上去
-- **区域是屏幕绝对坐标**，挪窗口、改分辨率后要重新框选（旧样本会随尺寸失效自动清空）
-- **多组共用一条抓屏线程**：组数多、间隔设得太小会互相挤，单轮耗时随组数线性增加
-- **单字符 OCR 不可靠**，见上表
-- 显示缩放不是 100% 时已做坐标换算，但改过缩放比例后建议重新框一次
-
-## 说明
-
-工具只在本机截屏、比对、模拟按键，不读写游戏内存、不修改游戏文件。部分游戏对自动化操作有各自的规定，使用范围请自行判断。
+The tool only captures the screen locally, compares pixels, and simulates keypresses. It does not read game memory or modify game files. Some games have their own rules about automation; judge the usage scope yourself.
