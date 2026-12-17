@@ -16,6 +16,7 @@ OCR样本/
 *.exe
 *.bak-*
 *.png
+release/
 
 # 个人配置：含屏幕绝对坐标，只提交示例
 ocr_trigger_config.json
